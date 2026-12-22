@@ -16,7 +16,7 @@ public class MainActivity extends Activity {
     private WebView web;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
-    /** Lets the page call AndroidApp.exit() */
+    /** Lets the page call AndroidApp.* methods */
     public class Bridge {
         @JavascriptInterface
         public void exit() {
@@ -26,6 +26,21 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void media(String which) {
             Web.mediaKey(MainActivity.this, which);
+        }
+
+        @JavascriptInterface
+        public void audioFocus(boolean gain) {
+            Web.setAudioFocus(MainActivity.this, gain);
+        }
+
+        @JavascriptInterface
+        public int getVolume() {
+            return Web.getMusicVolume(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void setVolume(int percent) {
+            Web.setMusicVolume(MainActivity.this, percent);
         }
     }
 
@@ -44,7 +59,9 @@ public class MainActivity extends Activity {
                         + "Cannot reach the photo frame server. Retrying...</body>",
                         "text/html", "utf-8", null);
                     handler.removeCallbacksAndMessages(null);
-                    handler.postDelayed(() -> web.loadUrl(Config.URL), 10000);
+                    handler.postDelayed(() -> {
+                        if (web != null) web.loadUrl(Config.URL);
+                    }, 10000);
                 }
             }
         });
@@ -69,6 +86,10 @@ public class MainActivity extends Activity {
     /** Back: the page closes its settings or exits; if the page isn't loaded, exit here. */
     @Override
     public void onBackPressed() {
+        if (web == null) {
+            nativeBack();
+            return;
+        }
         web.evaluateJavascript("(typeof onBack==='function')?(onBack(),1):0", v -> {
             if (!"1".equals(v)) nativeBack();
         });
@@ -81,25 +102,29 @@ public class MainActivity extends Activity {
     @Override
     protected void onRestart() {
         super.onRestart();
-        web.loadUrl(Config.URL);   // always start from the fixed URL when reopened
+        if (web != null) web.loadUrl(Config.URL);   // always start from the fixed URL when reopened
     }
 
     @Override
     protected void onStart() {
         super.onStart();
-        web.onResume();
+        if (web != null) web.onResume();
     }
 
     @Override
     protected void onStop() {
-        web.onPause();
+        if (web != null) web.onPause();
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
-        web.destroy();
+        if (isFinishing()) Web.setAudioFocus(this, false);
+        if (web != null) {
+            web.destroy();
+            web = null;
+        }
         super.onDestroy();
     }
 }

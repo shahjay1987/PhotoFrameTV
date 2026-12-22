@@ -9,13 +9,13 @@ import android.webkit.WebView;
 
 /**
  * Screensaver version. Interactive: remote keys go to the page (Left/Right = previous/next photo,
- * OK = settings). Back leaves; the Home button also leaves.
+ * OK = pause/settings). Back leaves; the Home button also leaves.
  */
 public class PhotoDream extends DreamService {
     private WebView web;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
-    /** Lets the page call AndroidApp.exit() */
+    /** Lets the page call AndroidApp.* methods */
     public class Bridge {
         @JavascriptInterface
         public void exit() {
@@ -25,6 +25,21 @@ public class PhotoDream extends DreamService {
         @JavascriptInterface
         public void media(String which) {
             Web.mediaKey(PhotoDream.this, which);
+        }
+
+        @JavascriptInterface
+        public void audioFocus(boolean gain) {
+            Web.setAudioFocus(PhotoDream.this, gain);
+        }
+
+        @JavascriptInterface
+        public int getVolume() {
+            return Web.getMusicVolume(PhotoDream.this);
+        }
+
+        @JavascriptInterface
+        public void setVolume(int percent) {
+            Web.setMusicVolume(PhotoDream.this, percent);
         }
     }
 
@@ -59,6 +74,7 @@ public class PhotoDream extends DreamService {
     @Override
     public void onDetachedFromWindow() {
         ui.removeCallbacksAndMessages(null);
+        Web.setAudioFocus(this, false);
         if (web != null) {
             web.destroy();
             web = null;

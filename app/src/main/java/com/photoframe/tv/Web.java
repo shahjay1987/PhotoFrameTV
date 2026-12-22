@@ -57,6 +57,35 @@ final class Web {
         }
     }
 
+    /**
+     * Reads current Android TV music stream volume as 0..100 percentage (-1 if unavailable).
+     * Expose from MainActivity's AndroidApp bridge as:
+     *   @JavascriptInterface public int getVolume() { return Web.getMusicVolume(this); }
+     */
+    static int getMusicVolume(Context c) {
+        AudioManager am = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return -1;
+        int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        if (max <= 0) return -1;
+        int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+        return Math.round((cur * 100f) / max);
+    }
+
+    /**
+     * Sets Android TV music stream volume directly from a 0..100 percentage.
+     * Expose from MainActivity's AndroidApp bridge as:
+     *   @JavascriptInterface public void setVolume(int percent) { Web.setMusicVolume(this, percent); }
+     */
+    static void setMusicVolume(Context c, int percent) {
+        AudioManager am = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return;
+        int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        if (max <= 0) return;
+        int clamped = Math.max(0, Math.min(100, percent));
+        int target = Math.round((clamped * max) / 100f);
+        am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+    }
+
     /** Sends media playback keys or TV volume adjustments to Android TV / active music player (e.g. Symfonium). */
     static void mediaKey(Context c, String which) {
         AudioManager am = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
