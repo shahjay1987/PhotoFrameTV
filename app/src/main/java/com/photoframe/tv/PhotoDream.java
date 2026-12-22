@@ -41,6 +41,26 @@ public class PhotoDream extends DreamService {
         public void setVolume(int percent) {
             Web.setMusicVolume(PhotoDream.this, percent);
         }
+
+        @JavascriptInterface
+        public void syncMusic(int tv, String stateJson) {
+            MusicService.syncFromBridge(PhotoDream.this, tv, stateJson);
+        }
+
+        @JavascriptInterface
+        public void stopMusic() {
+            MusicService.stopService(PhotoDream.this);
+        }
+
+        @JavascriptInterface
+        public boolean isMusicPlaying() {
+            return MusicService.isPlayingNow();
+        }
+
+        @JavascriptInterface
+        public long getMusicPositionMs() {
+            return MusicService.getCurrentPositionMs();
+        }
     }
 
     @Override
@@ -74,7 +94,9 @@ public class PhotoDream extends DreamService {
     @Override
     public void onDetachedFromWindow() {
         ui.removeCallbacksAndMessages(null);
-        Web.setAudioFocus(this, false);
+        if (!MusicService.isRunning()) {
+            Web.setAudioFocus(this, false);
+        }
         if (web != null) {
             web.destroy();
             web = null;

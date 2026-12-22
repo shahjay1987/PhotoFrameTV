@@ -42,6 +42,26 @@ public class MainActivity extends Activity {
         public void setVolume(int percent) {
             Web.setMusicVolume(MainActivity.this, percent);
         }
+
+        @JavascriptInterface
+        public void syncMusic(int tv, String stateJson) {
+            MusicService.syncFromBridge(MainActivity.this, tv, stateJson);
+        }
+
+        @JavascriptInterface
+        public void stopMusic() {
+            MusicService.stopService(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public boolean isMusicPlaying() {
+            return MusicService.isPlayingNow();
+        }
+
+        @JavascriptInterface
+        public long getMusicPositionMs() {
+            return MusicService.getCurrentPositionMs();
+        }
     }
 
     @Override
@@ -120,7 +140,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
-        if (isFinishing()) Web.setAudioFocus(this, false);
+        if (isFinishing() && !MusicService.isRunning()) {
+            Web.setAudioFocus(this, false);
+        }
         if (web != null) {
             web.destroy();
             web = null;
