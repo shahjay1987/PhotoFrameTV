@@ -3,7 +3,10 @@ package com.photoframe.tv;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.os.Build;
 import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.View;
@@ -11,7 +14,48 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 
 final class Web {
+    private static AudioFocusRequest focusRequest;
+    private static final AudioManager.OnAudioFocusChangeListener FOCUS_LISTENER = focusChange -> {
+        // Keep WebView playback responsive to transient focus changes without crashing
+    };
+
     private Web() {}
+
+    /**
+     * Requests or abandons Android music audio focus so built-in TV audio cleanly
+     * pauses any stray background player (such as Symfonium).
+     * Expose from MainActivity's AndroidApp bridge as:
+     *   @JavascriptInterface public void audioFocus(boolean gain) { Web.setAudioFocus(this, gain); }
+     */
+    static void setAudioFocus(Context c, boolean gain) {
+        AudioManager am = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (gain) {
+                if (focusRequest == null) {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build();
+                    focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                            .setAudioAttributes(attrs)
+                            .setOnAudioFocusChangeListener(FOCUS_LISTENER)
+                            .build();
+                }
+                am.requestAudioFocus(focusRequest);
+            } else if (focusRequest != null) {
+                am.abandonAudioFocusRequest(focusRequest);
+            }
+        } else {
+            if (gain) {
+                //noinspection deprecation
+                am.requestAudioFocus(FOCUS_LISTENER, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+            } else {
+                //noinspection deprecation
+                am.abandonAudioFocus(FOCUS_LISTENER);
+            }
+        }
+    }
 
     /** Sends media playback keys or TV volume adjustments to Android TV / active music player (e.g. Symfonium). */
     static void mediaKey(Context c, String which) {
@@ -52,6 +96,11 @@ final class Web {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        w.setKeepScreenOn(true);
         w.setBackgroundColor(Color.BLACK);
         w.setOverScrollMode(View.OVER_SCROLL_NEVER);
         w.setVerticalScrollBarEnabled(false);
