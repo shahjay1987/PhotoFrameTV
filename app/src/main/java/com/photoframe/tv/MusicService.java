@@ -37,7 +37,8 @@ import java.util.concurrent.Executors;
 /**
  * Foreground background music player for Photo Frame Android TV.
  * Streams audio directly from the Photo Frame server so music continues seamlessly
- * when the screensaver (PhotoDream) or MainActivity closes.
+ * when the screensaver (PhotoDream) or MainActivity closes, with smooth equal-power
+ * crossfading between songs.
  */
 public class MusicService extends Service {
     private static final String CHANNEL_ID = "photoframe_music";
@@ -52,6 +53,13 @@ public class MusicService extends Service {
     private static final long POLL_INTERVAL_MS = 1500L;
     private static final long REPORT_INTERVAL_MS = 2000L;
 
+    // Crossfade timings
+    private static final long AUTO_CROSSFADE_MS = 4000L;
+    private static final long MANUAL_CROSSFADE_MS = 1200L;
+    private static final long PRELOAD_BEFORE_END_MS = 8500L;
+    private static final long MIN_TRACK_FOR_CROSSFADE_MS = 12000L;
+    private static final long FADE_STEP_MS = 50L;
+
     // In-process state handoff avoids Intent/Binder size limits on large queues
     private static volatile MusicService instance;
     private static volatile boolean currentlyPlaying = false;
@@ -63,13 +71,25 @@ public class MusicService extends Service {
     private final ExecutorService net = Executors.newSingleThreadExecutor();
 
     private MediaPlayer player;
+    private MediaPlayer nextPlayer;
+    private MediaPlayer fadingOutPlayer;
     private MediaSession mediaSession;
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
     private boolean hasAudioFocus = false;
+    private float duckFactor = 1.0f;
+
     private boolean isPrepared = false;
     private boolean isPreparing = false;
+    private boolean nextIsPrepared = false;
+    private boolean nextIsPreparing = false;
+    private boolean pendingFadeInOnPrepare = false;
     private boolean destroyed = false;
+
+    // Active crossfade loop state
+    private boolean fadeActive = false;
+    private long fadeStartMs = 0L;
+    private long fadeDurationMs = AUTO_CROSSFADE_MS;
 
     private int tv = 1;
     private String baseUrl = "";
@@ -95,29 +115,70 @@ public class MusicService extends Service {
     private int lastAppliedMuted = -1;
     private int lastSeenHwPct = -1;
 
+    // Preloaded next-track metadata for seamless auto-crossfade
+    private String nextTrackId = "";
+    private int nextTrackIndex = -1;
+    private String nextTrackTitle = "";
+    private String nextTrackArtist = "";
+    private String nextTrackAlbum = "";
+    private long nextTrackDurationMs = 0L;
+    private String preloadedTrackId = "";
+    private int preloadedTrackIndex = -1;
+
+    // Tracks a promoted nextPlayer so the server's `next` response adopts playVersion without reload
+    private String adoptedTrackId = "";
+    private int adoptedQueueIndex = -1;
+    private long adoptedExpectedUntilMs = 0L;
+
     private final AudioManager.OnAudioFocusChangeListener focusListener = focusChange -> {
         if (destroyed) return;
         if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
             hasAudioFocus = true;
-            if (player != null) {
-                try {
-                    player.setVolume(1f, 1f);
-                } catch (Exception ignored) {
-                }
+            duckFactor = 1.0f;
+            if (!fadeActive && player != null) {
+                setPlayerGain(player, 1.0f);
             }
         } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-            if (player != null) {
-                try {
-                    player.setVolume(0.25f, 0.25f);
-                } catch (Exception ignored) {
-                }
+            duckFactor = 0.25f;
+            if (!fadeActive && player != null) {
+                setPlayerGain(player, 1.0f);
             }
         } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS
                 || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
             // Pause cleanly when another app (e.g. YouTube, Netflix) takes audio focus
             hasAudioFocus = false;
-            if (wantPlaying || (player != null && isPlayerPlayingSafe())) {
+            duckFactor = 1.0f;
+            if (wantPlaying || (player != null && isPlayerPlayingSafe(player))) {
                 pauseFromLocalAction();
+            }
+        }
+    };
+
+    private final Runnable fadeRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (destroyed || !fadeActive) return;
+            long elapsed = System.currentTimeMillis() - fadeStartMs;
+            float t = fadeDurationMs > 0 ? Math.min(1.0f, Math.max(0.0f, (float) elapsed / fadeDurationMs)) : 1.0f;
+            // Equal-power curve avoids volume dip in the middle of the transition
+            float inGain = (float) Math.sin(t * (Math.PI * 0.5));
+            float outGain = (float) Math.cos(t * (Math.PI * 0.5));
+
+            if (fadingOutPlayer != null) {
+                setPlayerGain(fadingOutPlayer, outGain);
+            }
+            if (player != null && isPrepared) {
+                setPlayerGain(player, inGain);
+            }
+
+            if (t >= 1.0f) {
+                fadeActive = false;
+                releaseFadingOutPlayer();
+                if (player != null && isPrepared) {
+                    setPlayerGain(player, 1.0f);
+                }
+            } else {
+                main.postDelayed(this, FADE_STEP_MS);
             }
         }
     };
@@ -137,6 +198,9 @@ public class MusicService extends Service {
             } else {
                 currentlyPlaying = false;
             }
+
+            // Preload next track and trigger equal-power auto-crossfade near song end
+            maybePreloadOrCrossfadeNext();
 
             // Scrobble once per track after min(240s, 50% duration)
             if (currentlyPlaying && currentTrackId.length() > 0 && currentDurationMs > 0) {
@@ -167,7 +231,7 @@ public class MusicService extends Service {
             }
 
             updateMediaSessionState();
-            main.postDelayed(this, 500L);
+            main.postDelayed(this, 250L);
         }
     };
 
@@ -271,6 +335,15 @@ public class MusicService extends Service {
         return 1;
     }
 
+    private void setPlayerGain(MediaPlayer mp, float gain) {
+        if (mp == null) return;
+        float g = Math.max(0.0f, Math.min(1.0f, gain * duckFactor));
+        try {
+            mp.setVolume(g, g);
+        } catch (Exception ignored) {
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -284,7 +357,7 @@ public class MusicService extends Service {
         initMediaSession();
         startInForeground(buildNotification());
 
-        main.postDelayed(tickRunnable, 500L);
+        main.postDelayed(tickRunnable, 250L);
         main.postDelayed(pollRunnable, POLL_INTERVAL_MS);
     }
 
@@ -505,6 +578,7 @@ public class MusicService extends Service {
     private void abandonAudioFocus() {
         if (audioManager == null || !hasAudioFocus) return;
         hasAudioFocus = false;
+        duckFactor = 1.0f;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (focusRequest != null) {
                 audioManager.abandonAudioFocusRequest(focusRequest);
@@ -515,36 +589,38 @@ public class MusicService extends Service {
         }
     }
 
-    private boolean isPlayerPlayingSafe() {
+    private boolean isPlayerPlayingSafe(MediaPlayer mp) {
         try {
-            return player != null && isPrepared && player.isPlaying();
+            return mp != null && mp.isPlaying();
         } catch (Exception e) {
             return false;
         }
     }
 
-    private void ensurePlayer() {
-        if (player != null) return;
-        player = new MediaPlayer();
-        player.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
-        player.setAudioAttributes(new AudioAttributes.Builder()
+    private MediaPlayer createConfiguredPlayer() {
+        MediaPlayer mp = new MediaPlayer();
+        mp.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+        mp.setAudioAttributes(new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build());
+        return mp;
+    }
 
-        player.setOnPreparedListener(mp -> {
-            if (destroyed || player != mp) return;
+    private void attachActiveListeners(MediaPlayer mp) {
+        mp.setOnPreparedListener(ready -> {
+            if (destroyed || player != ready) return;
             isPreparing = false;
             isPrepared = true;
             consecutiveErrors = 0;
-            int dur = mp.getDuration();
+            int dur = ready.getDuration();
             if (dur > 0) currentDurationMs = dur;
 
             if (pendingSeekMs > 0) {
                 int target = (int) Math.min(pendingSeekMs, currentDurationMs > 0 ? currentDurationMs : pendingSeekMs);
                 pendingSeekMs = -1L;
                 try {
-                    mp.seekTo(target);
+                    ready.seekTo(target);
                     currentPositionMs = target;
                 } catch (Exception ignored) {
                 }
@@ -553,15 +629,29 @@ public class MusicService extends Service {
             if (wantPlaying) {
                 if (requestAudioFocus()) {
                     try {
-                        mp.setVolume(1f, 1f);
-                        mp.start();
-                        currentlyPlaying = true;
+                        if (pendingFadeInOnPrepare && fadingOutPlayer != null) {
+                            pendingFadeInOnPrepare = false;
+                            setPlayerGain(ready, 0.0f);
+                            ready.start();
+                            currentlyPlaying = true;
+                            startCrossfadeLoop(MANUAL_CROSSFADE_MS);
+                        } else {
+                            pendingFadeInOnPrepare = false;
+                            setPlayerGain(ready, 1.0f);
+                            ready.start();
+                            currentlyPlaying = true;
+                        }
                     } catch (Exception ignored) {
                     }
                 } else {
+                    pendingFadeInOnPrepare = false;
                     wantPlaying = false;
                     currentlyPlaying = false;
+                    cancelCrossfade();
                 }
+            } else {
+                pendingFadeInOnPrepare = false;
+                cancelCrossfade();
             }
             updateMediaSessionMetadata();
             updateMediaSessionState();
@@ -569,14 +659,15 @@ public class MusicService extends Service {
             reportStateAsync(true);
         });
 
-        player.setOnCompletionListener(mp -> {
-            if (destroyed || player != mp || !isPrepared) return;
+        mp.setOnCompletionListener(done -> {
+            if (destroyed || player != done || !isPrepared) return;
             if ("one".equals(repeatMode)) {
                 try {
-                    mp.seekTo(0);
+                    done.seekTo(0);
                     currentPositionMs = 0L;
                     if (wantPlaying && requestAudioFocus()) {
-                        mp.start();
+                        setPlayerGain(done, 1.0f);
+                        done.start();
                         currentlyPlaying = true;
                     }
                 } catch (Exception ignored) {
@@ -584,15 +675,22 @@ public class MusicService extends Service {
                 reportStateAsync(true);
                 return;
             }
+            // If nextPlayer is already prepared, crossfade immediately instead of hard-cut
+            if (canCrossfadeToNext() && nextIsPrepared && nextPlayer != null) {
+                performAutoCrossfadeSwap();
+                return;
+            }
             currentlyPlaying = false;
             sendControlFromLocalAction("next");
         });
 
-        player.setOnErrorListener((mp, what, extra) -> {
-            if (destroyed || player != mp) return true;
+        mp.setOnErrorListener((errMp, what, extra) -> {
+            if (destroyed || player != errMp) return true;
             isPreparing = false;
             isPrepared = false;
             currentlyPlaying = false;
+            pendingFadeInOnPrepare = false;
+            cancelCrossfade();
             if (!wantPlaying || currentTrackId.isEmpty()) return true;
             consecutiveErrors++;
             if (queueLength > 1 && consecutiveErrors < 5) {
@@ -602,40 +700,237 @@ public class MusicService extends Service {
         });
     }
 
-    private void releasePlayer() {
-        isPreparing = false;
-        isPrepared = false;
-        currentlyPlaying = false;
-        if (player != null) {
-            try {
-                player.stop();
-            } catch (Exception ignored) {
-            }
-            try {
-                player.reset();
-            } catch (Exception ignored) {
-            }
-            try {
-                player.release();
-            } catch (Exception ignored) {
-            }
-            player = null;
+    private void releasePlayerInstance(MediaPlayer mp) {
+        if (mp == null) return;
+        try {
+            mp.setOnPreparedListener(null);
+            mp.setOnCompletionListener(null);
+            mp.setOnErrorListener(null);
+        } catch (Exception ignored) {
+        }
+        try {
+            mp.stop();
+        } catch (Exception ignored) {
+        }
+        try {
+            mp.reset();
+        } catch (Exception ignored) {
+        }
+        try {
+            mp.release();
+        } catch (Exception ignored) {
         }
     }
 
-    private void loadTrack(String trackId, String streamUrl, long restorePosMs) {
-        ensurePlayer();
+    private void releaseFadingOutPlayer() {
+        MediaPlayer out = fadingOutPlayer;
+        fadingOutPlayer = null;
+        if (out != null) {
+            releasePlayerInstance(out);
+        }
+    }
+
+    private void cancelCrossfade() {
+        fadeActive = false;
+        main.removeCallbacks(fadeRunnable);
+        releaseFadingOutPlayer();
+    }
+
+    private void startCrossfadeLoop(long durationMs) {
+        fadeActive = true;
+        fadeStartMs = System.currentTimeMillis();
+        fadeDurationMs = Math.max(100L, durationMs);
+        main.removeCallbacks(fadeRunnable);
+        main.post(fadeRunnable);
+    }
+
+    private void releaseNextPlayer() {
+        nextIsPreparing = false;
+        nextIsPrepared = false;
+        preloadedTrackId = "";
+        preloadedTrackIndex = -1;
+        MediaPlayer np = nextPlayer;
+        nextPlayer = null;
+        if (np != null) {
+            releasePlayerInstance(np);
+        }
+    }
+
+    private void releaseAllPlayers() {
+        cancelCrossfade();
+        releaseNextPlayer();
+        isPreparing = false;
+        isPrepared = false;
+        currentlyPlaying = false;
+        pendingFadeInOnPrepare = false;
+        MediaPlayer p = player;
+        player = null;
+        if (p != null) {
+            releasePlayerInstance(p);
+        }
+    }
+
+    private boolean canCrossfadeToNext() {
+        return wantPlaying
+                && queueLength > 1
+                && !"one".equals(repeatMode)
+                && !nextTrackId.isEmpty()
+                && nextTrackIndex >= 0
+                && !nextTrackId.equals(currentTrackId)
+                && currentDurationMs >= MIN_TRACK_FOR_CROSSFADE_MS;
+    }
+
+    private void preloadNextTrack() {
+        if (nextTrackId.isEmpty() || baseUrl.isEmpty()) return;
+        if (nextTrackId.equals(preloadedTrackId) && nextTrackIndex == preloadedTrackIndex) {
+            return;
+        }
+        releaseNextPlayer();
+        preloadedTrackId = nextTrackId;
+        preloadedTrackIndex = nextTrackIndex;
+        nextIsPreparing = true;
+        nextIsPrepared = false;
+
+        try {
+            String encodedId = URLEncoder.encode(nextTrackId, "UTF-8");
+            String streamUrl = baseUrl + "/api/music/stream?id=" + encodedId + "&tv=" + tv;
+            final MediaPlayer np = createConfiguredPlayer();
+            nextPlayer = np;
+            np.setOnPreparedListener(ready -> {
+                if (destroyed || nextPlayer != ready) return;
+                nextIsPreparing = false;
+                nextIsPrepared = true;
+            });
+            np.setOnErrorListener((errMp, what, extra) -> {
+                if (nextPlayer == errMp) {
+                    releaseNextPlayer();
+                }
+                return true;
+            });
+            np.setDataSource(streamUrl);
+            np.prepareAsync();
+        } catch (Exception e) {
+            releaseNextPlayer();
+        }
+    }
+
+    private void performAutoCrossfadeSwap() {
+        if (nextPlayer == null || !nextIsPrepared) return;
+        if (!requestAudioFocus()) return;
+
+        // Finish any older fade before starting a new one
+        cancelCrossfade();
+
+        MediaPlayer outgoing = player;
+        MediaPlayer incoming = nextPlayer;
+        nextPlayer = null;
+        nextIsPreparing = false;
+        nextIsPrepared = false;
+        preloadedTrackId = "";
+        preloadedTrackIndex = -1;
+
+        fadingOutPlayer = outgoing;
+        player = incoming;
+        isPrepared = true;
+        isPreparing = false;
+        attachActiveListeners(incoming);
+
+        // Promote track metadata right away so Notification & MediaSession switch cleanly
+        currentTrackId = nextTrackId;
+        queueIndex = nextTrackIndex;
+        currentTitle = nextTrackTitle.isEmpty() ? "Unknown Track" : nextTrackTitle;
+        currentArtist = nextTrackArtist;
+        currentAlbum = nextTrackAlbum;
+        int incomingDur = 0;
+        try {
+            incomingDur = incoming.getDuration();
+        } catch (Exception ignored) {
+        }
+        currentDurationMs = incomingDur > 0 ? incomingDur : nextTrackDurationMs;
+        currentPositionMs = 0L;
+        consecutiveErrors = 0;
+
+        // Clear stale next metadata until server returns the new queue window
+        nextTrackId = "";
+        nextTrackIndex = -1;
+        nextTrackTitle = "";
+        nextTrackArtist = "";
+        nextTrackAlbum = "";
+        nextTrackDurationMs = 0L;
+
+        // Mark as adopted so server's `next` response bumps playVersion without reloading
+        adoptedTrackId = currentTrackId;
+        adoptedQueueIndex = queueIndex;
+        adoptedExpectedUntilMs = System.currentTimeMillis() + 6000L;
+        localActionHoldUntilMs = System.currentTimeMillis() + 2500L;
+
+        try {
+            setPlayerGain(incoming, 0.0f);
+            incoming.start();
+            currentlyPlaying = true;
+        } catch (Exception e) {
+            currentlyPlaying = false;
+            cancelCrossfade();
+            sendControlFromLocalAction("next");
+            return;
+        }
+
+        startCrossfadeLoop(AUTO_CROSSFADE_MS);
+        updateMediaSessionMetadata();
+        updateMediaSessionState();
+        refreshNotification();
+        sendControlFromLocalAction("next");
+    }
+
+    private void maybePreloadOrCrossfadeNext() {
+        if (!currentlyPlaying || !isPrepared || player == null || fadeActive) return;
+        if (!canCrossfadeToNext() || currentDurationMs <= 0) return;
+
+        long remainingMs = currentDurationMs - currentPositionMs;
+        if (remainingMs <= PRELOAD_BEFORE_END_MS && !nextIsPreparing && !nextIsPrepared) {
+            preloadNextTrack();
+        }
+        if (remainingMs <= AUTO_CROSSFADE_MS && remainingMs > 150L && nextIsPrepared && nextPlayer != null) {
+            performAutoCrossfadeSwap();
+        }
+    }
+
+    private void loadTrack(String trackId, String streamUrl, long restorePosMs, boolean crossfadeManual) {
+        // Cancel any previous fading-out player before handing off
+        cancelCrossfade();
+        releaseNextPlayer();
+        adoptedTrackId = "";
+        adoptedQueueIndex = -1;
+        adoptedExpectedUntilMs = 0L;
+
+        if (crossfadeManual && player != null && isPrepared && isPlayerPlayingSafe(player) && wantPlaying) {
+            fadingOutPlayer = player;
+            player = null;
+            pendingFadeInOnPrepare = true;
+        } else {
+            pendingFadeInOnPrepare = false;
+            if (player != null) {
+                releasePlayerInstance(player);
+                player = null;
+            }
+        }
+
         isPrepared = false;
         isPreparing = true;
         currentlyPlaying = false;
         pendingSeekMs = restorePosMs > 1000L ? restorePosMs : -1L;
         currentPositionMs = restorePosMs > 0L ? restorePosMs : 0L;
+
         try {
-            player.reset();
-            player.setDataSource(streamUrl);
-            player.prepareAsync();
+            MediaPlayer mp = createConfiguredPlayer();
+            player = mp;
+            attachActiveListeners(mp);
+            mp.setDataSource(streamUrl);
+            mp.prepareAsync();
         } catch (Exception e) {
             isPreparing = false;
+            pendingFadeInOnPrepare = false;
+            cancelCrossfade();
             consecutiveErrors++;
             if (queueLength > 1 && consecutiveErrors < 5) {
                 sendControlFromLocalAction("next");
@@ -664,14 +959,56 @@ public class MusicService extends Service {
         }
     }
 
+    private void updateNextTrackMeta(JSONArray queue, int curIdx, String repeat) {
+        int candidate = -1;
+        if (queue != null && queue.length() > 1 && !"one".equals(repeat)) {
+            if (curIdx + 1 < queue.length()) {
+                candidate = curIdx + 1;
+            } else if ("all".equals(repeat)) {
+                candidate = 0;
+            }
+        }
+        if (candidate < 0) {
+            nextTrackId = "";
+            nextTrackIndex = -1;
+            nextTrackTitle = "";
+            nextTrackArtist = "";
+            nextTrackAlbum = "";
+            nextTrackDurationMs = 0L;
+            if (nextPlayer != null) {
+                releaseNextPlayer();
+            }
+            return;
+        }
+        try {
+            JSONObject nt = queue.getJSONObject(candidate);
+            String newNextId = nt.optString("id", "");
+            if (!newNextId.equals(preloadedTrackId) || candidate != preloadedTrackIndex) {
+                if (nextPlayer != null) {
+                    releaseNextPlayer();
+                }
+            }
+            nextTrackId = newNextId;
+            nextTrackIndex = candidate;
+            nextTrackTitle = nt.optString("title", "Unknown Track");
+            nextTrackArtist = nt.optString("artist", "");
+            nextTrackAlbum = nt.optString("album", "");
+            double nd = nt.optDouble("duration", 0.0);
+            nextTrackDurationMs = nd > 0 ? Math.round(nd * 1000.0) : 0L;
+        } catch (Exception ignored) {
+            nextTrackId = "";
+            nextTrackIndex = -1;
+        }
+    }
+
     private void applyStateJson(String json, boolean fromPoll) {
         if (destroyed || json == null || json.isEmpty()) return;
         try {
             JSONObject st = new JSONObject(json);
             JSONArray queue = st.optJSONArray("queue");
             queueLength = queue != null ? queue.length() : 0;
-            queueIndex = st.optInt("queueIndex", -1);
-            repeatMode = st.optString("repeat", "all");
+            int nextQueueIndex = st.optInt("queueIndex", -1);
+            String nextRepeat = st.optString("repeat", "all");
             int nextPlayVersion = st.optInt("playVersion", 0);
             int nextSeekVersion = st.optInt("seekVersion", 0);
             double posSec = st.optDouble("positionSec", 0.0);
@@ -682,21 +1019,33 @@ public class MusicService extends Service {
 
             applyVolumeFromServer(volume, muted);
 
+            // Ignore stale poll packets while waiting for the server to confirm a crossfade swap
+            if (fromPoll && !adoptedTrackId.isEmpty() && System.currentTimeMillis() < adoptedExpectedUntilMs) {
+                if (nextPlayVersion <= playVersion && nextQueueIndex != adoptedQueueIndex) {
+                    return;
+                }
+            }
+
+            repeatMode = nextRepeat;
             boolean holdActive = fromPoll && System.currentTimeMillis() < localActionHoldUntilMs;
             if (!holdActive) {
                 wantPlaying = serverPlaying;
             }
 
-            if (queue == null || queueIndex < 0 || queueIndex >= queue.length()) {
+            if (queue == null || nextQueueIndex < 0 || nextQueueIndex >= queue.length()) {
                 loadedKey = "";
                 currentTrackId = "";
+                queueIndex = -1;
                 currentTitle = "Photo Frame Music";
                 currentArtist = "";
                 currentAlbum = "";
                 currentDurationMs = 0L;
                 currentPositionMs = 0L;
                 wantPlaying = false;
-                releasePlayer();
+                adoptedTrackId = "";
+                adoptedQueueIndex = -1;
+                updateNextTrackMeta(null, -1, nextRepeat);
+                releaseAllPlayers();
                 abandonAudioFocus();
                 updateMediaSessionMetadata();
                 updateMediaSessionState();
@@ -704,8 +1053,27 @@ public class MusicService extends Service {
                 return;
             }
 
-            JSONObject track = queue.getJSONObject(queueIndex);
+            JSONObject track = queue.getJSONObject(nextQueueIndex);
             String trackId = track.optString("id", "");
+
+            // Adopt playVersion silently if this track was just promoted by auto-crossfade
+            if (!adoptedTrackId.isEmpty()
+                    && trackId.equals(adoptedTrackId)
+                    && nextQueueIndex == adoptedQueueIndex) {
+                adoptedTrackId = "";
+                adoptedQueueIndex = -1;
+                adoptedExpectedUntilMs = 0L;
+                playVersion = nextPlayVersion;
+                loadedKey = trackId + ":" + nextPlayVersion;
+                lastSeekVersion = nextSeekVersion;
+                updateNextTrackMeta(queue, nextQueueIndex, nextRepeat);
+                updateMediaSessionMetadata();
+                updateMediaSessionState();
+                refreshNotification();
+                return;
+            }
+
+            queueIndex = nextQueueIndex;
             currentTrackId = trackId;
             currentTitle = track.optString("title", "Unknown Track");
             currentArtist = track.optString("artist", "");
@@ -715,12 +1083,15 @@ public class MusicService extends Service {
                 currentDurationMs = Math.round(trackDur * 1000.0);
             }
 
+            updateNextTrackMeta(queue, nextQueueIndex, nextRepeat);
+
             if (lastSeekVersion < 0) {
                 lastSeekVersion = nextSeekVersion;
             }
 
             String nextLoadKey = trackId + ":" + nextPlayVersion;
             if (!nextLoadKey.equals(loadedKey)) {
+                boolean hadLoadedTrack = !loadedKey.isEmpty();
                 loadedKey = nextLoadKey;
                 playVersion = nextPlayVersion;
                 consecutiveErrors = 0;
@@ -728,7 +1099,7 @@ public class MusicService extends Service {
                 initialRestorePending = false;
                 String encodedId = URLEncoder.encode(trackId, "UTF-8");
                 String streamUrl = baseUrl + "/api/music/stream?id=" + encodedId + "&tv=" + tv;
-                loadTrack(trackId, streamUrl, restoreMs);
+                loadTrack(trackId, streamUrl, restoreMs, hadLoadedTrack);
                 return;
             }
             initialRestorePending = false;
@@ -750,10 +1121,10 @@ public class MusicService extends Service {
             }
 
             if (player != null && isPrepared) {
-                if (wantPlaying && !isPlayerPlayingSafe()) {
+                if (wantPlaying && !isPlayerPlayingSafe(player)) {
                     if (requestAudioFocus()) {
                         try {
-                            player.setVolume(1f, 1f);
+                            setPlayerGain(player, 1.0f);
                             player.start();
                             currentlyPlaying = true;
                         } catch (Exception ignored) {
@@ -761,7 +1132,8 @@ public class MusicService extends Service {
                     } else {
                         wantPlaying = false;
                     }
-                } else if (!wantPlaying && isPlayerPlayingSafe()) {
+                } else if (!wantPlaying && isPlayerPlayingSafe(player)) {
+                    cancelCrossfade();
                     try {
                         player.pause();
                     } catch (Exception ignored) {
@@ -782,10 +1154,10 @@ public class MusicService extends Service {
         if (currentTrackId.isEmpty()) return;
         localActionHoldUntilMs = System.currentTimeMillis() + 2000L;
         wantPlaying = true;
-        if (player != null && isPrepared && !isPlayerPlayingSafe()) {
+        if (player != null && isPrepared && !isPlayerPlayingSafe(player)) {
             if (requestAudioFocus()) {
                 try {
-                    player.setVolume(1f, 1f);
+                    setPlayerGain(player, 1.0f);
                     player.start();
                     currentlyPlaying = true;
                 } catch (Exception ignored) {
@@ -800,7 +1172,8 @@ public class MusicService extends Service {
     private void pauseFromLocalAction() {
         localActionHoldUntilMs = System.currentTimeMillis() + 2000L;
         wantPlaying = false;
-        if (player != null && isPlayerPlayingSafe()) {
+        cancelCrossfade();
+        if (player != null && isPlayerPlayingSafe(player)) {
             try {
                 player.pause();
                 currentPositionMs = Math.max(0L, player.getCurrentPosition());
@@ -961,7 +1334,7 @@ public class MusicService extends Service {
             }
         }
         reportStateAsync(true);
-        releasePlayer();
+        releaseAllPlayers();
         abandonAudioFocus();
         stopForeground(true);
         stopSelf();
@@ -972,7 +1345,7 @@ public class MusicService extends Service {
         destroyed = true;
         currentlyPlaying = false;
         main.removeCallbacksAndMessages(null);
-        releasePlayer();
+        releaseAllPlayers();
         abandonAudioFocus();
         if (mediaSession != null) {
             try {
